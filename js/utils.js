@@ -360,6 +360,188 @@ EF.utils = (function () {
     }
   }
 
+
+  // =====================================================================
+  //  IMPORT SIMPLIFIÉ : copier-coller MT5, Excel (.xlsx), détection auto
+  // =====================================================================
+  const DATE_RE = /^\d{4}[.\-\/]\d{2}[.\-\/]\d{2}/;
+
+  // Nombres MT5 : "1 234.56", "1 234,56", "-12.50" -> nombre JS
+  function num(v) {
+    if (v === null || v === undefined) return 0;
+    let s = String(v).replace(/[\s\u00a0\u202f]/g, '');
+    if (s.includes(',') && !s.includes('.')) s = s.replace(',', '.');
+    else s = s.replace(/,/g, '');
+    const n = parseFloat(s);
+    return isNaN(n) ? 0 : n;
+  }
+  function numOrNull(v) { const n = num(v); return n ? n : null; }
+  function mt5DateToISO(s) {
+    if (!s) return null;
+    const d = new Date(String(s).trim().replace(/^(\d{4})[.\-\/](\d{2})[.\-\/](\d{2})/, '$1-$2-$3').replace(' ', 'T'));
+    return isNaN(d) ? null : d.toISOString();
+  }
+
+  // Une ligne "Positions" MT5 déjà rangée dans l'ordre standard -> trade
+  function positionToTrade(f, accountId, note) {
+    let trade = {
+      id: uid(),
+      externalId: f.ticket ? String(f.ticket).trim() : null,
+      accountId,
+      asset: (f.symbol || 'INCONNU').toString().trim().toUpperCase(),
+      assetClass: 'Forex',
+      direction: String(f.type || '').toLowerCase().includes('sell') ? 'Sell' : 'Buy',
+      size: numOrNull(f.volume),
+      entryPrice: numOrNull(f.openPrice),
+      exitPrice: numOrNull(f.closePrice),
+      sl: numOrNull(f.sl),
+      tp: numOrNull(f.tp),
+      pnl: num(f.profit),
+      commission: num(f.commission),
+      swap: num(f.swap),
+      rr: null,
+      entryTime: mt5DateToISO(f.openTime) || new Date().toISOString(),
+      exitTime: mt5DateToISO(f.closeTime),
+      durationMinutes: null,
+      strategyId: 'none',
+      session: 'auto',
+      tags: ['import-mt5'],
+      notes: note || 'Importé depuis MT5.',
+      emotion: 'Calme',
+      planRespected: true,
+      screenshotBefore: null,
+      screenshotAfter: null,
+      createdAt: new Date().toISOString()
+    };
+    return computeTradeDerived(trade);
+  }
+
+  // Cherche l'index de la n-ième colonne dont l'en-tête contient l'un des mots
+  function colIndex(headers, words, nth) {
+    let seen = 0;
+    for (let i = 0; i < headers.length; i++) {
+      const h = headers[i];
+      if (words.some(w => h === w || h.startsWith(w))) {
+        if (seen === (nth || 0)) return i;
+        seen++;
+      }
+    }
+    return -1;
+  }
+
+  // Tableau de lignes (tableaux de cellules) -> trades. Marche pour le
+  // copier-coller MT5 et pour les feuilles Excel. Utilise l'en-tête s'il y
+  // en a un (robuste aux colonnes vides), sinon l'ordre standard MT5.
+  function rowsToPositionTrades(rows, accountId, note) {
+    const clean = rows.map(r => r.map(c => (c === null || c === undefined) ? '' : String(c).trim()));
+
+    // rapport Excel : on saute jusqu'à la section "Positions"
+    let start = 0;
+    for (let i = 0; i < clean.length; i++) {
+      const first = clean[i].find(c => c !== '');
+      if (first && /^positions?$/i.test(first) && clean[i].filter(c => c !== '').length === 1) { start = i + 1; break; }
+    }
+    const body = clean.slice(start);
+
+    // 1) avec en-tête
+    for (let i = 0; i < body.length; i++) {
+      const h = body[i].map(c => c.toLowerCase().replace(/\s+/g, ''));
+      const hits = ['symbol', 'symbole', 'volume', 'profit', 'swap', 'commission', 'type'].filter(k => h.some(c => c === k || c.startsWith(k))).length;
+      if (hits < 4) continue;
+      if (h.some(c => c.startsWith('deal') || c.startsWith('direction') || c.startsWith('transaction'))) return { trades: [], deals: true };
+      const idx = {
+        openTime: colIndex(h, ['time', 'heure', 'opentime'], 0),
+        ticket: colIndex(h, ['position', 'ticket', 'order'], 0),
+        symbol: colIndex(h, ['symbol', 'symbole'], 0),
+        type: colIndex(h, ['type'], 0),
+        volume: colIndex(h, ['volume'], 0),
+        openPrice: colIndex(h, ['price', 'prix'], 0),
+        sl: colIndex(h, ['s/l'], 0),
+        tp: colIndex(h, ['t/p'], 0),
+        closeTime: colIndex(h, ['time', 'heure', 'closetime'], 1),
+        closePrice: colIndex(h, ['price', 'prix'], 1),
+        commission: colIndex(h, ['commission'], 0),
+        swap: colIndex(h, ['swap'], 0),
+        profit: colIndex(h, ['profit'], 0)
+      };
+      if (idx.symbol < 0 || idx.profit < 0 || idx.openTime < 0) break;
+      const trades = [];
+      for (let j = i + 1; j < body.length; j++) {
+        const r = body[j];
+        const open = r[idx.openTime];
+        if (!open || !DATE_RE.test(open)) { if (trades.length) break; else continue; }
+        const get = (k) => idx[k] >= 0 ? r[idx[k]] : '';
+        trades.push(positionToTrade({
+          openTime: open, ticket: get('ticket'), symbol: get('symbol'), type: get('type'), volume: get('volume'),
+          openPrice: get('openPrice'), sl: get('sl'), tp: get('tp'), closeTime: get('closeTime'), closePrice: get('closePrice'),
+          commission: get('commission'), swap: get('swap'), profit: get('profit')
+        }, accountId, note));
+      }
+      if (trades.length) return { trades };
+      break;
+    }
+
+    // 2) sans en-tête : ordre standard (13 colonnes, date en 1re et 9e)
+    const trades = [];
+    for (const r0 of body) {
+      const r = r0.filter((c, k, a) => !(c === '' && k === a.length - 1)); // retire cellules vides en fin
+      if (r.length < 13 || !DATE_RE.test(r[0]) || !DATE_RE.test(r[8])) continue;
+      trades.push(positionToTrade({
+        openTime: r[0], ticket: r[1], symbol: r[2], type: r[3], volume: r[4], openPrice: r[5], sl: r[6], tp: r[7],
+        closeTime: r[8], closePrice: r[9], commission: r[10], swap: r[11], profit: r[12]
+      }, accountId, note));
+    }
+    return { trades };
+  }
+
+  // Texte copié depuis MT5 (onglet Historique) ou n'importe quel CSV collé
+  function importFromText(text, fileName, accountId) {
+    text = String(text || '');
+    if (!text.trim()) return { trades: [] };
+    const lower = (fileName || '').toLowerCase();
+    const looksHtml = lower.endsWith('.htm') || lower.endsWith('.html') || /<table/i.test(text.slice(0, 3000));
+    if (looksHtml) return { trades: importTradesFromFile(text, fileName, accountId) };
+
+    // CSV de l'export automatique Ember
+    const ember = parseEmberExportCSV(text, accountId);
+    if (ember.length) return { trades: ember };
+
+    // texte collé depuis MT5 : séparé par tabulations (ou ; ou ,)
+    const lines = text.split(/\r?\n/).filter(l => l.trim().length);
+    const sep = lines.some(l => l.includes('\t')) ? '\t' : (lines[0] && lines[0].split(';').length > 5 ? ';' : ',');
+    const rows = lines.map(l => l.split(sep));
+    const res = rowsToPositionTrades(rows, accountId, 'Importé depuis MT5.');
+    if (res.trades.length || res.deals) return res;
+
+    // dernier recours : ancien parsing générique par en-têtes
+    try {
+      const generic = parseCSV(text).map(r => mapCsvRowToTrade(r, accountId)).map(computeTradeDerived);
+      return { trades: generic.filter(t => t.asset && t.asset !== 'INCONNU') };
+    } catch (e) { return { trades: [] }; }
+  }
+
+  // Fichier Excel (.xlsx / .xls) exporté par MT5
+  function importFromXlsxBuffer(buf, accountId) {
+    if (!window.XLSX) throw new Error('XLSX_NOT_LOADED');
+    const wb = XLSX.read(buf, { type: 'array' });
+    for (const name of wb.SheetNames) {
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, raw: false, defval: '' });
+      const res = rowsToPositionTrades(rows, accountId, 'Importé depuis MT5 (Excel).');
+      if (res.trades.length || res.deals) return res;
+    }
+    return { trades: [] };
+  }
+
+  // Point d'entrée unique : un File (html, csv, xlsx...) -> { trades, deals? }
+  async function importFromFile(file, accountId) {
+    const lower = (file.name || '').toLowerCase();
+    if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+      return importFromXlsxBuffer(await file.arrayBuffer(), accountId);
+    }
+    const text = await readFileSmart(file);
+    return importFromText(text, file.name, accountId);
+  }
+
   // Point d'entrée unique pour tout import (CSV ou HTML) : tente d'abord la
   // lecture ciblée de la section "Positions" (la plus fiable), et retombe
   // sur le parsing générique par en-têtes si elle ne trouve rien.
@@ -529,6 +711,7 @@ EF.utils = (function () {
     detectSession, dayOfWeekLabel, computeTradeDerived, groupBy, sum, resultOf,
     computeStats, resolveStrategyName, parseCSV, parseHTMLReport, parseImportFile,
     parseMT5PositionsToTrades, parseEmberExportCSV, importTradesFromFile, mapCsvRowToTrade,
-    resizeImageFile, downloadJSON, debounce, readFileSmart
+    resizeImageFile, downloadJSON, debounce, readFileSmart,
+    importFromText, importFromFile, importFromXlsxBuffer, rowsToPositionTrades
   };
 })();
