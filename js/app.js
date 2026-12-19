@@ -54,15 +54,13 @@
 
   // ================= NAVIGATION =================
   const pageTitles = {
-    dashboard: 'Dashboard', absolut: 'Absolut', rewind: 'Rewind', stats: 'Statistiques',
+    dashboard: 'Dashboard', journal: 'Journal', stats: 'Statistiques',
     calendar: 'Calendrier', goals: 'Objectifs', coach: 'Coach IA', settings: 'Réglages'
   };
   function switchPage(name) {
     $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.page === name));
     $$('.page').forEach(p => p.classList.toggle('active', p.dataset.page === name));
     $('#page-title').textContent = pageTitles[name] || name;
-    document.body.dataset.page = name;
-    if (name !== 'rewind') document.body.classList.remove('rewind-full');
     renderPage(name);
   }
   $('#nav').addEventListener('click', (e) => {
@@ -110,23 +108,10 @@
   $('#account-switch-mobile').addEventListener('change', (e) => onAccountChange(e.target.value));
   function currentPage() { return $('.nav-item.active').dataset.page; }
 
-  // ================= SITES INTÉGRÉS (Absolut, Rewind) =================
-  // Chaque site reste indépendant (son dossier) ; on ne charge son cadre qu'à la première ouverture.
-  function mountFrame(name) {
-    const f = $('#' + name + '-frame');
-    if (f && !f.getAttribute('src')) f.setAttribute('src', f.dataset.src);
-  }
-  // Rewind demande le plein écran quand une session de backtest est lancée (et le rend à la fin)
-  window.addEventListener('message', (e) => {
-    const f = $('#rewind-frame');
-    if (!f || e.source !== f.contentWindow || !e.data || e.data.type !== 'rewind-fullscreen') return;
-    document.body.classList.toggle('rewind-full', !!e.data.on);
-  });
-
   // ================= RENDER ROUTER =================
   function renderPage(name) {
     if (name === 'dashboard') renderDashboard();
-    else if (name === 'absolut' || name === 'rewind') mountFrame(name);
+    else if (name === 'journal') renderJournal();
     else if (name === 'stats') renderStats();
     else if (name === 'calendar') renderCalendar();
     else if (name === 'goals') renderGoals();
@@ -253,7 +238,6 @@
   }
 
   function renderJournal() {
-    if (!$('#journal-list')) return;
     populateJournalFilters();
     const acc = activeAccount();
     let trades = accountTrades();
@@ -313,11 +297,9 @@
     $$('[data-dup]', list).forEach(btn => btn.addEventListener('click', (e) => { e.stopPropagation(); duplicateTrade(btn.dataset.dup); }));
     $$('[data-del]', list).forEach(btn => btn.addEventListener('click', (e) => { e.stopPropagation(); deleteTrade(btn.dataset.del); }));
   }
-  // (ancien onglet Journal remplacé par Absolut : ces filtres n'existent plus dans la page)
   ['j-search', 'j-filter-asset', 'j-filter-strategy', 'j-filter-session', 'j-filter-result', 'j-sort'].forEach(id => {
-    const el = $('#' + id); if (!el) return;
-    el.addEventListener('input', U.debounce(renderJournal, 120));
-    el.addEventListener('change', renderJournal);
+    $('#' + id).addEventListener('input', U.debounce(renderJournal, 120));
+    $('#' + id).addEventListener('change', renderJournal);
   });
 
   function duplicateTrade(id) {
@@ -820,7 +802,20 @@
   async function initAutoSyncIfConnected() {
     if (!EF.connect.supported()) return;
     connectHandle = await EF.connect.getStoredHandle();
-    if (connectHandle) { silentSync(); startAutoSync(); }
+    if (connectHandle) {
+      silentSync(); startAutoSync();
+      // Chrome peut redemander la permission après un redémarrage : elle ne
+      // s'obtient que sur un geste de l'utilisateur, donc au premier clic.
+      try {
+        if ((await connectHandle.queryPermission({ mode: 'read' })) !== 'granted') {
+          document.addEventListener('click', function once() {
+            document.removeEventListener('click', once);
+            silentSync();
+          });
+        }
+      } catch (e) { /* ignoré */ }
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') silentSync(); });
+    }
   }
 
   function connectStatusEl() { return $('#connect-status'); }
@@ -842,7 +837,7 @@
       $('#connect-forget').disabled = true;
     }
   }
-  $('#btn-connect-account').addEventListener('click', () => { refreshConnectUI(); openModal('modal-connect'); });
+  $('#btn-connect-account').addEventListener('click', () => { closeModal('modal-import'); refreshConnectUI(); openModal('modal-connect'); });
 
   $('#connect-pick').addEventListener('click', async () => {
     try {
@@ -887,24 +882,96 @@
     toast('Compte déconnecté');
   });
 
-  // ================= IMPORT CSV =================
-  $('#btn-import-csv').addEventListener('click', () => { $('#csv-preview').textContent = ''; $('#csv-file').value = ''; openModal('modal-import'); });
-  let pendingImportTrades = [];
-  $('#csv-file').addEventListener('change', () => {
-    const file = $('#csv-file').files[0]; if (!file) return;
-    U.readFileSmart(file).then(text => {
-      pendingImportTrades = U.importTradesFromFile(text, file.name, activeAccount().id);
-      $('#csv-preview').textContent = pendingImportTrades.length ? `${pendingImportTrades.length} trade(s) détecté(s) et prêt(s) à être importés.` : "Aucun trade reconnu dans ce fichier — vérifie qu'il s'agit bien d'un export d'historique MT5.";
-    }).catch(() => { $('#csv-preview').textContent = 'Impossible de lire ce fichier.'; });
+  // ================= IMPORT MT5 (simplifié) =================
+  // 3 façons d'importer, sans étape de confirmation :
+  //   1) glisser-déposer un fichier n'importe où dans l'app
+  //   2) choisir un fichier dans la fenêtre d'import
+  //   3) coller (Ctrl+V) le texte copié depuis l'onglet Historique de MT5
+  function setImportStatus(msg, kind) {
+    const el = $('#import-status'); if (!el) return;
+    el.textContent = msg || ''; el.className = 'import-status' + (kind ? ' ' + kind : '');
+  }
+  function importModalOpen() { return $('#modal-import').classList.contains('open'); }
+
+  // Ajoute les trades neufs, ignore les doublons, affiche le résultat
+  function commitImported(trades, hint) {
+    const fresh = EF.connect.mergeTrades(state.trades, trades);
+    const dups = trades.length - fresh.length;
+    if (fresh.length) {
+      state.trades.push(...fresh);
+      persistTrades();
+      renderPage(currentPage());
+    }
+    let msg;
+    if (!trades.length) msg = hint || "Aucun trade reconnu. Dans MT5, ouvre l'onglet Historique (affichage « Positions ») puis réessaie.";
+    else if (!fresh.length) msg = `Déjà à jour : ${trades.length} trade(s) déjà présents, rien de nouveau.`;
+    else msg = `${fresh.length} trade(s) importé(s)` + (dups ? ` · ${dups} doublon(s) ignoré(s)` : '');
+    const ok = fresh.length > 0;
+    if (importModalOpen()) {
+      setImportStatus(msg, ok ? 'ok' : (trades.length ? '' : 'err'));
+      if (ok) setTimeout(() => closeModal('modal-import'), 1100);
+    }
+    toast(msg);
+    return fresh.length;
+  }
+  const DEALS_HINT = "Cet export est la vue « Transactions ». Dans MT5, passe l'historique en affichage « Positions » (clic droit → Positions) puis recommence.";
+
+  async function importFiles(files) {
+    const acc = activeAccount();
+    let all = [], hint = '';
+    for (const f of files) {
+      try {
+        const res = await U.importFromFile(f, acc.id);
+        if (res.deals) hint = DEALS_HINT;
+        all = all.concat(res.trades || []);
+      } catch (e) {
+        console.error('Import échoué', f.name, e);
+        hint = e.message === 'XLSX_NOT_LOADED'
+          ? "Lecture Excel indisponible (connexion internet nécessaire). Exporte plutôt en HTML ou CSV."
+          : `Impossible de lire « ${f.name} ».`;
+      }
+    }
+    commitImported(all, hint);
+  }
+  function importPastedText(text) {
+    const res = U.importFromText(text, '', activeAccount().id);
+    commitImported(res.trades || [], res.deals ? DEALS_HINT : '');
+  }
+
+  $('#btn-import-csv').addEventListener('click', () => { setImportStatus(''); $('#import-file').value = ''; openModal('modal-import'); });
+  $('#import-file').addEventListener('change', () => {
+    const files = Array.from($('#import-file').files || []);
+    if (files.length) { setImportStatus('Lecture en cours...'); importFiles(files); }
   });
-  $('#csv-confirm').addEventListener('click', () => {
-    if (!pendingImportTrades.length) { toast('Aucune donnée à importer'); return; }
-    const fresh = EF.connect.mergeTrades(state.trades, pendingImportTrades);
-    state.trades.push(...fresh);
-    persistTrades();
-    closeModal('modal-import');
-    toast(`${fresh.length} trade(s) importé(s)${fresh.length < pendingImportTrades.length ? ' (doublons ignorés)' : ''}`);
-    renderPage(currentPage());
+
+  // glisser-déposer partout dans l'app
+  (function setupDragDrop() {
+    const overlay = $('#drop-overlay');
+    let depth = 0;
+    const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+    window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; overlay.classList.add('show'); });
+    window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); });
+    window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; depth = Math.max(0, depth - 1); if (!depth) overlay.classList.remove('show'); });
+    window.addEventListener('drop', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); depth = 0; overlay.classList.remove('show');
+      const files = Array.from(e.dataTransfer.files || []);
+      if (files.length) importFiles(files);
+    });
+  })();
+
+  // Ctrl+V : colle l'historique copié dans MT5 (ignoré si on tape dans un champ)
+  document.addEventListener('paste', (e) => {
+    const t = e.target;
+    if (t && (/^(input|textarea|select)$/i.test(t.tagName) || t.isContentEditable)) return;
+    const text = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
+    if (text.trim().length < 20) return;
+    const res = U.importFromText(text, '', activeAccount().id);
+    // hors fenêtre d'import : on n'agit que si ça ressemble vraiment à des trades MT5
+    if (!importModalOpen() && !(res.trades && res.trades.length) && !res.deals) return;
+    e.preventDefault();
+    if (!importModalOpen()) openModal('modal-import');
+    commitImported(res.trades || [], res.deals ? DEALS_HINT : '');
   });
 
   // ================= PWA =================
