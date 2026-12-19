@@ -13,6 +13,7 @@
 <meta name="apple-mobile-web-app-title" content="Ember">
 <link rel="stylesheet" href="css/style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.5.0/chart.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 </head>
 <body>
 <canvas id="bg-canvas"></canvas>
@@ -32,13 +33,9 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
         Dashboard
       </button>
-      <button class="nav-item" data-page="absolut">
+      <button class="nav-item" data-page="journal">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h13a3 3 0 013 3v13H7a3 3 0 01-3-3V4z"/><path d="M8 9h8M8 13h8M8 17h4"/></svg>
-        Absolut
-      </button>
-      <button class="nav-item" data-page="rewind">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M11 6l-7 6 7 6V6z"/><path d="M20 6l-7 6 7 6V6z"/></svg>
-        Rewind
+        Journal
       </button>
       <button class="nav-item" data-page="stats">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 20V10M12 20V4M20 20v-7"/></svg>
@@ -77,8 +74,7 @@
       </div>
       <div class="topbar-actions">
         <select id="account-switch-mobile" class="account-switch-mobile"></select>
-        <button class="btn btn-ghost btn-sm" id="btn-connect-account">Connecter un compte</button>
-        <button class="btn btn-ghost btn-sm" id="btn-import-csv">Importer rapport (MT5)</button>
+        <button class="btn btn-ghost btn-sm" id="btn-import-csv">Importer MT5</button>
         <button class="btn btn-primary" id="btn-new-trade">+ Nouveau trade</button>
       </div>
     </div>
@@ -182,12 +178,25 @@
     </section>
 
     <!-- ---------- JOURNAL ---------- -->
-    <section class="page page-absolut" data-page="absolut">
-      <iframe id="absolut-frame" class="absolut-frame" title="Absolut" data-src="absolut/index.html?embed=1" loading="lazy"></iframe>
-    </section>
-
-    <section class="page page-absolut" data-page="rewind">
-      <iframe id="rewind-frame" class="absolut-frame" title="Rewind" data-src="rewind/index.html?embed=1" loading="lazy"></iframe>
+    <section class="page" data-page="journal">
+      <div class="toolbar">
+        <input type="text" id="j-search" placeholder="Rechercher (actif, tag, note...)">
+        <select id="j-filter-asset"><option value="">Tous les actifs</option></select>
+        <select id="j-filter-strategy"><option value="">Toutes les stratégies</option></select>
+        <select id="j-filter-session"><option value="">Toutes les sessions</option><option>Asie</option><option>Londres</option><option>New York</option><option>Hors session</option></select>
+        <select id="j-filter-result"><option value="">Tous les résultats</option><option value="win">Gagnants</option><option value="loss">Perdants</option><option value="be">Break-even</option></select>
+        <select id="j-sort">
+          <option value="date-desc">Date (récent)</option>
+          <option value="date-asc">Date (ancien)</option>
+          <option value="pnl-desc">P&amp;L décroissant</option>
+          <option value="pnl-asc">P&amp;L croissant</option>
+          <option value="rr-desc">RR décroissant</option>
+        </select>
+      </div>
+      <div class="trow-head">
+        <div>Date</div><div>Actif</div><div>Sens</div><div>P&amp;L</div><div>P&amp;L %</div><div>RR</div><div>Stratégie</div><div>Session</div><div>Tags</div><div>Actions</div>
+      </div>
+      <div id="journal-list"></div>
     </section>
 
     <!-- ---------- STATISTIQUES ---------- -->
@@ -426,11 +435,22 @@
 
 <div class="modal-overlay" id="modal-import">
   <div class="modal">
-    <div class="modal-header"><div class="modal-title">Importer un rapport (MT5)</div><button class="modal-close" data-close>&times;</button></div>
-    <p class="text-dim" style="margin-top:0;">Exporte ton historique depuis MetaTrader 5 (Terminal → onglet Histoire → clic droit → Rapport), puis charge le fichier ici — CSV ou HTML sont tous les deux acceptés, pas besoin d'Excel. Les colonnes reconnues : date, actif/symbole, type, volume, prix, s/l, t/p, profit.</p>
-    <div class="field"><label>Fichier (CSV ou HTML)</label><input type="file" accept=".csv,.html,.htm" id="csv-file"></div>
-    <div id="csv-preview" class="text-faint" style="font-size:12px;"></div>
-    <div class="modal-foot"><button class="btn btn-ghost" data-close>Annuler</button><button class="btn btn-primary" id="csv-confirm">Importer</button></div>
+    <div class="modal-header"><div class="modal-title">Importer depuis MT5</div><button class="modal-close" data-close>&times;</button></div>
+    <label class="dropzone" id="dropzone" for="import-file">
+      <div class="dropzone-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></div>
+      <div class="dropzone-title">Glisse ton fichier ici ou clique pour le choisir</div>
+      <div class="dropzone-sub">HTML, CSV ou Excel (.xlsx) exporté depuis MT5</div>
+      <input type="file" id="import-file" accept=".csv,.html,.htm,.xlsx,.xls" multiple hidden>
+    </label>
+    <div class="import-or">ou</div>
+    <div class="import-paste">
+      <strong>Copier-coller :</strong> dans MT5, onglet <em>Historique</em> &rarr; <kbd>Ctrl</kbd>+<kbd>A</kbd> puis <kbd>Ctrl</kbd>+<kbd>C</kbd>. Reviens ici et fais <kbd>Ctrl</kbd>+<kbd>V</kbd>.
+    </div>
+    <div id="import-status" class="import-status"></div>
+    <div class="modal-foot" style="justify-content:space-between;">
+      <button class="btn btn-ghost btn-sm" id="btn-connect-account" type="button">Synchronisation automatique</button>
+      <button class="btn btn-ghost" data-close>Fermer</button>
+    </div>
   </div>
 </div>
 
@@ -452,9 +472,14 @@
 
 <div class="modal-overlay" id="modal-connect">
   <div class="modal">
-    <div class="modal-header"><div class="modal-title">Connecter un compte</div><button class="modal-close" data-close>&times;</button></div>
-    <p class="text-dim" style="margin-top:0;">Choisis une fois le fichier d'historique exporté depuis ton terminal MT5 — CSV ou HTML, les deux sont acceptés, pas besoin d'Excel. Une fois connecté, l'app se resynchronise <strong>automatiquement toutes les minutes</strong> en arrière-plan — tu peux aussi forcer une synchro immédiate ci-dessous.</p>
-    <p class="text-faint" style="font-size:12px;">Fonctionne dans Chrome ou Edge, servi via Live Server (ou tout serveur local) — pas en ouverture directe du fichier (file://).</p>
+    <div class="modal-header"><div class="modal-title">Synchronisation automatique MT5</div><button class="modal-close" data-close>&times;</button></div>
+    <p class="text-dim" style="margin-top:0;">Une fois configuré, Ember se met à jour tout seul dès que MT5 est lancé : le script <strong>EmberAutoExport</strong> écrit tes trades clôturés dans un fichier, et Ember le relit <strong>toutes les minutes</strong>.</p>
+    <ol class="text-dim" style="font-size:13px;line-height:1.7;padding-left:18px;margin:10px 0;">
+      <li>Installe le script dans MT5 (voir le guide <code>EmberAutoExport.mq5</code>) et attache-le à un graphique.</li>
+      <li>Clique sur <em>Choisir le fichier</em> ci-dessous et sélectionne <code>EmberExport.csv</code> (dossier <code>MetaQuotes\Terminal\Common\Files</code>).</li>
+      <li>C'est tout : plus rien à importer à la main.</li>
+    </ol>
+    <p class="text-faint" style="font-size:12px;">Fonctionne dans Chrome ou Edge, avec Ember ouvert via https ou un serveur local (pas en ouverture directe du fichier). Si le navigateur redemande l'autorisation après un redémarrage, un simple clic dans Ember suffit.</p>
     <div id="connect-status" class="text-faint" style="font-size:12.5px;margin:14px 0;">Aucun fichier connecté.</div>
     <div class="modal-foot" style="justify-content:flex-start;">
       <button class="btn btn-primary" id="connect-pick">Choisir le fichier</button>
@@ -467,6 +492,7 @@
 <div class="lightbox" id="lightbox"><button class="lightbox-close" id="lightbox-close">&times;</button><img id="lightbox-img" src="" alt=""></div>
 
 <div id="toast-stack"></div>
+<div id="drop-overlay"><div class="drop-overlay-box">Lâche ton fichier MT5 pour l'importer</div></div>
 
 <script src="js/background.js"></script>
 <script src="js/storage.js"></script>
